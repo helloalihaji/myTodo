@@ -1,81 +1,44 @@
-import React, { useState } from 'react';
-import {
-  DndContext,
-  DragEndEvent,
-  PointerSensor,
-  closestCenter,
-  useSensor,
-  useSensors,
-} from '@dnd-kit/core';
-import { SortableContext, verticalListSortingStrategy } from '@dnd-kit/sortable';
+import { memo } from 'react';
 import TaskItem from './TaskItem';
 import { Task } from '../types';
 
 interface TaskGroupProps {
   title: string;
   tasks: Task[];
-  taskRefs: React.MutableRefObject<Record<string, HTMLInputElement>>;
+  registerTaskRef: (taskId: string, el: HTMLInputElement | null) => void;
   onFocusPrevious: (taskId: string) => void;
   onFocusNext: (taskId: string) => void;
-  onDragEnd: (event: DragEndEvent) => void;
-  isRTL?: boolean;
+  onDeleteFocus: (taskId: string) => void;
 }
 
-export default function TaskGroup({
+const TaskGroup = memo(function TaskGroup({
   title,
   tasks,
-  taskRefs,
+  registerTaskRef,
   onFocusPrevious,
   onFocusNext,
-  onDragEnd,
+  onDeleteFocus,
 }: TaskGroupProps) {
-  const [isDraggingAny, setIsDraggingAny] = useState(false);
-
-  const sensors = useSensors(
-    useSensor(PointerSensor, {
-      activationConstraint: {
-        distance: 2,
-      },
-    })
-  );
-
   return (
-    <div className="mb-5">
+    <div className="mb-5 last:mb-1">
       <h3 className="text-xs font-medium text-gray-400 dark:text-gray-500 mb-2 px-1">
         {title} ({tasks.length})
       </h3>
-      <DndContext
-        sensors={sensors}
-        collisionDetection={closestCenter}
-        onDragStart={() => setIsDraggingAny(true)}
-        onDragCancel={() => setIsDraggingAny(false)}
-        onDragEnd={(e) => {
-          setIsDraggingAny(false);
-          onDragEnd(e);
-        }}
-      >
-        <SortableContext
-          items={tasks.map((t) => t.id)}
-          strategy={verticalListSortingStrategy}
-        >
-          <div className="space-y-0.5">
-            {tasks.map((task) => (
-              <TaskItem
-                key={task.id}
-                task={task}
-                isAnyDragging={isDraggingAny}
-                onFocusPrevious={() => onFocusPrevious(task.id)}
-                onFocusNext={() => onFocusNext(task.id)}
-                ref={(el) => {
-                  if (el) {
-                    taskRefs.current[task.id] = el;
-                  }
-                }}
-              />
-            ))}
-          </div>
-        </SortableContext>
-      </DndContext>
+      <div role="list" className="space-y-0.5">
+        {tasks.map((task) => (
+          <TaskItem
+            key={task.id}
+            task={task}
+            isSortable={false}
+            onFocusPrevious={onFocusPrevious}
+            onFocusNext={onFocusNext}
+            onDeleteFocus={onDeleteFocus}
+            ref={(el) => registerTaskRef(task.id, el)}
+          />
+        ))}
+      </div>
     </div>
   );
-}
+});
+
+export default TaskGroup;

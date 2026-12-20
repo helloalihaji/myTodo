@@ -10,8 +10,11 @@ final class BundleSchemeHandler: NSObject, WKURLSchemeHandler {
     }
 
     func webView(_ webView: WKWebView, start urlSchemeTask: WKURLSchemeTask) {
-        guard let reqURL = urlSchemeTask.request.url else {
-            urlSchemeTask.didFailWithError(URLError(.badURL))
+        guard let reqURL = urlSchemeTask.request.url,
+              reqURL.scheme == "app",
+              reqURL.host == "mytodo",
+              (urlSchemeTask.request.httpMethod ?? "GET").uppercased() == "GET" else {
+            urlSchemeTask.didFailWithError(URLError(.unsupportedURL))
             return
         }
 
@@ -27,6 +30,7 @@ final class BundleSchemeHandler: NSObject, WKURLSchemeHandler {
         let fileURL = baseDir.appendingPathComponent(relPath).standardizedFileURL.resolvingSymlinksInPath()
         let basePrefix = baseDir.path.hasSuffix("/") ? baseDir.path : baseDir.path + "/"
         guard fileURL.path.hasPrefix(basePrefix),
+              (try? fileURL.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true,
               let data = try? Data(contentsOf: fileURL) else {
             urlSchemeTask.didFailWithError(URLError(.fileDoesNotExist))
             return
@@ -36,7 +40,10 @@ final class BundleSchemeHandler: NSObject, WKURLSchemeHandler {
         let headers: [String: String] = [
             "Content-Type": mime,
             "Content-Length": "\(data.count)",
+            "Content-Security-Policy": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'none'; media-src 'self' blob:; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
             "X-Content-Type-Options": "nosniff",
+            "X-Frame-Options": "DENY",
+            "Cross-Origin-Resource-Policy": "same-origin",
             "Cache-Control": "no-cache"
         ]
 
@@ -76,6 +83,16 @@ final class BundleSchemeHandler: NSObject, WKURLSchemeHandler {
 final class DraggableWebView: WKWebView {
     var lastMouseDownEvent: NSEvent?
 
+    override init(frame: CGRect, configuration: WKWebViewConfiguration) {
+        super.init(frame: frame, configuration: configuration)
+        unregisterDraggedTypes()
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        unregisterDraggedTypes()
+    }
+
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
         return true
     }
@@ -88,24 +105,48 @@ final class DraggableWebView: WKWebView {
         lastMouseDownEvent = event
         super.mouseDown(with: event)
     }
+
+    override func mouseUp(with event: NSEvent) {
+        lastMouseDownEvent = nil
+        super.mouseUp(with: event)
+    }
+}
+
+final class WeakScriptMessageHandler: NSObject, WKScriptMessageHandler {
+    private weak var target: WKScriptMessageHandler?
+
+    init(target: WKScriptMessageHandler) {
+        self.target = target
+        super.init()
+    }
+
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        target?.userContentController(userContentController, didReceive: message)
+    }
 }
 
 final class TrackpadHapticEngine {
     static let shared = TrackpadHapticEngine()
 
     private typealias MTDeviceCreateListFunc = @convention(c) () -> Unmanaged<CFArray>?
-    private typealias MTDeviceGetMTActuatorFunc = @convention(c) (CFTypeRef) -> CFTypeRef?
+    private typealias MTDeviceGetMTActuatorFunc = @convention(c) (CFTypeRef) -> Unmanaged<CFTypeRef>?
     private typealias MTActuatorOpenFunc = @convention(c) (CFTypeRef) -> Int32
     private typealias MTActuatorCloseFunc = @convention(c) (CFTypeRef) -> Int32
-    private typealias MTActuatorIsOpenFunc = @convention(c) (CFTypeRef) -> Bool
+    private typealias MTActuatorIsOpenFunc = @convention(c) (CFTypeRef) -> Int32
     private typealias MTActuatorActuateFunc = @convention(c) (CFTypeRef, Int32, UInt32, Float, Float) -> Int32
 
+    private let queue = DispatchQueue(label: "com.alirezahaji.mytodo.haptics", qos: .userInteractive)
     private var createList: MTDeviceCreateListFunc?
     private var getActuator: MTDeviceGetMTActuatorFunc?
     private var openActuator: MTActuatorOpenFunc?
     private var closeActuator: MTActuatorCloseFunc?
     private var isOpenActuator: MTActuatorIsOpenFunc?
     private var actuate: MTActuatorActuateFunc?
+
+    private var cachedDevices: [AnyObject] = []
+    private var cachedActuators: [CFTypeRef] = []
+    private var lastPulseUptime: TimeInterval = 0
+    private var lastPulsePriority: Int = 0
 
     private init() {
         if let handle = dlopen("/System/Library/PrivateFrameworks/MultitouchSupport.framework/MultitouchSupport", RTLD_NOW) {
@@ -128,71 +169,141 @@ final class TrackpadHapticEngine {
                 actuate = unsafeBitCast(p, to: MTActuatorActuateFunc.self)
             }
         }
+
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self,
+            selector: #selector(handleWake),
+            name: NSWorkspace.didWakeNotification,
+            object: nil
+        )
+    }
+
+    @objc private func handleWake() {
+        queue.async { [weak self] in
+            self?.closeAllLocked()
+        }
+    }
+
+    private func closeAllLocked() {
+        if let closeActuator = closeActuator, let isOpenActuator = isOpenActuator {
+            for actuator in cachedActuators {
+                if isOpenActuator(actuator) != 0 {
+                    _ = closeActuator(actuator)
+                }
+            }
+        }
+        cachedActuators.removeAll()
+        cachedDevices.removeAll()
+    }
+
+    private func ensureActuatorsLocked() -> [CFTypeRef] {
+        if !cachedActuators.isEmpty {
+            return cachedActuators
+        }
+        guard let createList = createList,
+              let getActuator = getActuator,
+              let openActuator = openActuator,
+              let isOpenActuator = isOpenActuator,
+              let devices = createList()?.takeRetainedValue() as? [AnyObject] else {
+            return []
+        }
+
+        cachedDevices = devices
+        var opened: [CFTypeRef] = []
+        for dev in devices {
+            if let actuator = getActuator(dev as CFTypeRef)?.takeUnretainedValue() {
+                if isOpenActuator(actuator) != 0 || openActuator(actuator) == 0 {
+                    opened.append(actuator)
+                }
+            }
+        }
+        cachedActuators = opened
+        return opened
+    }
+
+    func shutdown() {
+        queue.sync {
+            closeAllLocked()
+        }
     }
 
     func trigger(style: String) {
         let actuationID: Int32
         let pattern: NSHapticFeedbackManager.FeedbackPattern
+        let priority: Int
         switch style {
         case "medium":
             actuationID = 4
             pattern = .levelChange
+            priority = 3
         case "light":
-            actuationID = 6
+            actuationID = 2
             pattern = .generic
+            priority = 2
         default:
-            actuationID = 3
+            actuationID = 1
             pattern = .alignment
+            priority = 1
         }
 
-        var didActuate = false
-        if let createList = createList,
-           let getActuator = getActuator,
-           let openActuator = openActuator,
-           let closeActuator = closeActuator,
-           let isOpenActuator = isOpenActuator,
-           let actuate = actuate,
-           let devices = createList()?.takeRetainedValue() as? [AnyObject] {
-            for dev in devices {
-                if let actuator = getActuator(dev as CFTypeRef) {
-                    let wasOpen = isOpenActuator(actuator)
-                    if !wasOpen {
-                        _ = openActuator(actuator)
-                    }
+        queue.async { [weak self] in
+            guard let self = self else { return }
+            let now = ProcessInfo.processInfo.systemUptime
+            if now - self.lastPulseUptime < 0.026 && priority <= self.lastPulsePriority {
+                return
+            }
+            self.lastPulseUptime = now
+            self.lastPulsePriority = priority
+
+            var didActuate = false
+            if let actuate = self.actuate {
+                var actuators = self.ensureActuatorsLocked()
+                for actuator in actuators {
                     if actuate(actuator, actuationID, 0, 0.0, 0.0) == 0 {
                         didActuate = true
                     }
-                    if !wasOpen {
-                        _ = closeActuator(actuator)
+                }
+                if !didActuate && !actuators.isEmpty {
+                    self.closeAllLocked()
+                    actuators = self.ensureActuatorsLocked()
+                    for actuator in actuators {
+                        if actuate(actuator, actuationID, 0, 0.0, 0.0) == 0 {
+                            didActuate = true
+                        }
                     }
                 }
             }
-        }
 
-        if !didActuate {
-            NSHapticFeedbackManager.defaultPerformer.perform(pattern, performanceTime: .now)
+            if !didActuate {
+                DispatchQueue.main.async {
+                    NSHapticFeedbackManager.defaultPerformer.perform(pattern, performanceTime: .now)
+                }
+            }
         }
     }
 }
 
-final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler, NSWindowDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler, WKNavigationDelegate, WKUIDelegate, NSWindowDelegate {
     private var window: NSWindow!
     private var webView: DraggableWebView!
     private var quickNoteHelperProcess: Process?
+    private var saveFrameWorkItem: DispatchWorkItem?
+    private var lastBlurDispatchUptime: TimeInterval = 0
 
-    private let storageFileURL: URL = {
+    private let appSupportDir: URL = {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
         let dir = appSupport.appendingPathComponent("myTodo", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir.appendingPathComponent("task-storage.json")
+        try? FileManager.default.createDirectory(
+            at: dir,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        return dir
     }()
 
-    private let windowFrameFileURL: URL = {
-        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
-        let dir = appSupport.appendingPathComponent("myTodo", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir.appendingPathComponent("window-frame.json")
-    }()
+    private lazy var storageFileURL: URL = appSupportDir.appendingPathComponent("task-storage.json")
+    private lazy var storageBackupFileURL: URL = appSupportDir.appendingPathComponent("task-storage.bak.json")
+    private lazy var windowFrameFileURL: URL = appSupportDir.appendingPathComponent("window-frame.json")
 
     private func refreshBootstrapUserScript(on userContent: WKUserContentController) {
         let savedJSON = (try? String(contentsOf: storageFileURL, encoding: .utf8)) ?? ""
@@ -207,6 +318,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
 
         let bootstrapJS = """
         (function() {
+          if (window.location.origin !== 'app://mytodo') return;
           try {
             const diskValue = \(escapedJSON);
             if (diskValue) {
@@ -219,7 +331,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             try {
               origSetItem.call(this, key, value);
             } catch (e) {}
-            if (key === 'task-storage') {
+            if (this === window.localStorage && key === 'task-storage') {
               try {
                 window.webkit.messageHandlers.storage.postMessage(String(value));
               } catch (e) {}
@@ -237,7 +349,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         userContent.addUserScript(preloadScript)
     }
 
-    private func saveWindowFrame() {
+    private func writePrivateFile(_ data: Data, to url: URL) {
+        try? data.write(to: url, options: .atomic)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+    }
+
+    private func scheduleSaveWindowFrame() {
+        saveFrameWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            self?.saveWindowFrameNow()
+        }
+        saveFrameWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3, execute: item)
+    }
+
+    private func saveWindowFrameNow() {
+        saveFrameWorkItem?.cancel()
+        saveFrameWorkItem = nil
         guard let window = window else { return }
         let f = window.frame
         let dict: [String: CGFloat] = [
@@ -247,7 +375,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             "height": f.size.height
         ]
         if let data = try? JSONSerialization.data(withJSONObject: dict, options: [.prettyPrinted]) {
-            try? data.write(to: windowFrameFileURL, options: .atomic)
+            writePrivateFile(data, to: windowFrameFileURL)
         }
     }
 
@@ -258,48 +386,72 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
               let y = (dict["y"] as? NSNumber)?.doubleValue,
               let w = (dict["width"] as? NSNumber)?.doubleValue,
               let h = (dict["height"] as? NSNumber)?.doubleValue,
-              w >= 320, h >= 260 else {
+              x.isFinite, y.isFinite, w.isFinite, h.isFinite,
+              w >= 480, h >= 420 else {
             return false
         }
-        let savedRect = NSRect(x: x, y: y, width: w, height: h)
+        var savedRect = NSRect(x: x, y: y, width: w, height: h)
+        let screens = NSScreen.screens
+        if !screens.isEmpty {
+            let intersectsAny = screens.contains { $0.visibleFrame.intersects(savedRect) }
+            if !intersectsAny, let mainVisible = (NSScreen.main ?? screens.first)?.visibleFrame {
+                let clampedW = min(savedRect.width, mainVisible.width)
+                let clampedH = min(savedRect.height, mainVisible.height)
+                savedRect = NSRect(
+                    x: mainVisible.midX - clampedW / 2,
+                    y: mainVisible.midY - clampedH / 2,
+                    width: clampedW,
+                    height: clampedH
+                )
+            }
+        }
         window.setFrame(savedRect, display: true)
         return true
     }
 
+    private func dispatchWebBlurOnce() {
+        let now = ProcessInfo.processInfo.systemUptime
+        guard now - lastBlurDispatchUptime > 0.08 else { return }
+        lastBlurDispatchUptime = now
+        webView?.evaluateJavaScript("window.dispatchEvent(new Event('blur'));", completionHandler: nil)
+    }
+
     func windowDidMove(_ notification: Notification) {
-        saveWindowFrame()
+        scheduleSaveWindowFrame()
     }
 
     func windowDidResize(_ notification: Notification) {
-        saveWindowFrame()
+        scheduleSaveWindowFrame()
     }
 
     func windowWillClose(_ notification: Notification) {
-        saveWindowFrame()
+        saveWindowFrameNow()
     }
 
     func windowDidResignKey(_ notification: Notification) {
-        saveWindowFrame()
-        webView?.evaluateJavaScript("window.dispatchEvent(new Event('blur'));", completionHandler: nil)
+        scheduleSaveWindowFrame()
+        dispatchWebBlurOnce()
     }
 
     func applicationDidResignActive(_ notification: Notification) {
-        saveWindowFrame()
-        webView?.evaluateJavaScript("window.dispatchEvent(new Event('blur'));", completionHandler: nil)
+        saveWindowFrameNow()
+        dispatchWebBlurOnce()
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         setupMainMenu()
 
         let config = WKWebViewConfiguration()
+        config.mediaTypesRequiringUserActionForPlayback = []
         let userContent = WKUserContentController()
+        let weakProxy = WeakScriptMessageHandler(target: self)
 
         refreshBootstrapUserScript(on: userContent)
-        userContent.add(self, name: "storage")
-        userContent.add(self, name: "theme")
-        userContent.add(self, name: "windowDrag")
-        userContent.add(self, name: "zoom")
-        userContent.add(self, name: "haptic")
+        userContent.add(weakProxy, name: "storage")
+        userContent.add(weakProxy, name: "theme")
+        userContent.add(weakProxy, name: "windowDrag")
+        userContent.add(weakProxy, name: "zoom")
+        userContent.add(weakProxy, name: "haptic")
         config.userContentController = userContent
 
         let resourceURL = Bundle.main.resourceURL!.appendingPathComponent("web", isDirectory: true)
@@ -312,6 +464,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             backing: .buffered,
             defer: false
         )
+        window.isReleasedWhenClosed = false
         window.title = "myTodo"
         window.titlebarAppearsTransparent = true
         window.titleVisibility = .hidden
@@ -329,10 +482,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             }
         }
         window.setFrameAutosaveName("myTodoMainWindow")
-        saveWindowFrame()
+        saveWindowFrameNow()
 
         webView = DraggableWebView(frame: window.contentView!.bounds, configuration: config)
         webView.autoresizingMask = [.width, .height]
+        webView.navigationDelegate = self
+        webView.uiDelegate = self
         webView.setValue(false, forKey: "drawsBackground")
 
         let container = NSView(frame: window.contentView!.bounds)
@@ -376,19 +531,49 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         NSApp.activate(ignoringOtherApps: true)
     }
 
+    func webView(
+        _ webView: WKWebView,
+        decidePolicyFor navigationAction: WKNavigationAction,
+        decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
+    ) {
+        if let url = navigationAction.request.url,
+           url.scheme == "app",
+           url.host == "mytodo" {
+            decisionHandler(.allow)
+        } else {
+            decisionHandler(.cancel)
+        }
+    }
+
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        refreshBootstrapUserScript(on: webView.configuration.userContentController)
+        if let startURL = URL(string: "app://mytodo/index.html") {
+            webView.load(URLRequest(url: startURL))
+        }
+    }
+
     private func launchQuickNoteHelper() {
+        if let existing = quickNoteHelperProcess, existing.isRunning {
+            return
+        }
         guard let execURL = Bundle.main.executableURL else { return }
         let helperURL = execURL.deletingLastPathComponent().appendingPathComponent("myTodoQuickNote")
         guard FileManager.default.isExecutableFile(atPath: helperURL.path) else { return }
 
         let proc = Process()
         proc.executableURL = helperURL
+        proc.terminationHandler = { [weak self] _ in
+            DispatchQueue.main.async {
+                self?.quickNoteHelperProcess = nil
+            }
+        }
         try? proc.run()
         quickNoteHelperProcess = proc
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        saveWindowFrame()
+        saveWindowFrameNow()
+        TrackpadHapticEngine.shared.shutdown()
         if let proc = quickNoteHelperProcess, proc.isRunning {
             proc.terminate()
         }
@@ -408,52 +593,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
 
-        guard let data = try? JSONSerialization.data(withJSONObject: [trimmed, rawId]),
-              let arrString = String(data: data, encoding: .utf8),
-              arrString.count >= 2 else {
-            return
-        }
-        let argsInside = String(arrString.dropFirst().dropLast())
-        let js = """
-        (function() {
-          if (typeof window.__myTodoPrependTask === 'function') {
-            window.__myTodoPrependTask(\(argsInside));
-            return true;
-          }
-          return false;
-        })();
-        """
         DispatchQueue.main.async { [weak self] in
-            self?.webView?.evaluateJavaScript(js, completionHandler: nil)
+            guard let webView = self?.webView,
+                  webView.url?.scheme == "app",
+                  webView.url?.host == "mytodo" else { return }
+            webView.callAsyncJavaScript(
+                "if (typeof window.__myTodoPrependTask === 'function') { window.__myTodoPrependTask(text, id); }",
+                arguments: ["text": trimmed, "id": rawId],
+                in: nil,
+                in: .page,
+                completionHandler: nil
+            )
         }
     }
 
     @objc private func handleQuickNoteDelete(_ note: Notification) {
         let rawId = (note.userInfo?["id"] as? String) ?? (note.object as? String) ?? ""
-        let rawText = (note.userInfo?["text"] as? String) ?? ""
-        guard !rawId.isEmpty || !rawText.isEmpty else { return }
+        guard !rawId.isEmpty else { return }
 
-        guard let data = try? JSONSerialization.data(withJSONObject: [rawId, rawText]),
-              let arrString = String(data: data, encoding: .utf8),
-              arrString.count >= 2 else {
-            return
-        }
-        let argsInside = String(arrString.dropFirst().dropLast())
-        let js = """
-        (function() {
-          if (typeof window.__myTodoDeleteTask === 'function') {
-            window.__myTodoDeleteTask(\(argsInside));
-            return true;
-          }
-          return false;
-        })();
-        """
         DispatchQueue.main.async { [weak self] in
-            self?.webView?.evaluateJavaScript(js, completionHandler: nil)
+            guard let webView = self?.webView,
+                  webView.url?.scheme == "app",
+                  webView.url?.host == "mytodo" else { return }
+            webView.callAsyncJavaScript(
+                "if (typeof window.__myTodoDeleteTask === 'function') { window.__myTodoDeleteTask(id); }",
+                arguments: ["id": rawId],
+                in: nil,
+                in: .page,
+                completionHandler: nil
+            )
         }
     }
 
     @objc private func triggerQuickNoteFromMenu() {
+        launchQuickNoteHelper()
         DistributedNotificationCenter.default().postNotificationName(
             Notification.Name("com.alirezahaji.mytodo.toggleQuickNote"),
             object: nil,
@@ -463,32 +636,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     }
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        guard message.frameInfo.isMainFrame,
+              message.frameInfo.securityOrigin.protocol == "app",
+              message.frameInfo.securityOrigin.host == "mytodo" else {
+            return
+        }
+
         if message.name == "storage", let jsonString = message.body as? String {
-            try? jsonString.write(to: storageFileURL, atomically: true, encoding: .utf8)
+            guard let data = jsonString.data(using: .utf8),
+                  let parsed = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let state = parsed["state"] as? [String: Any],
+                  state["tasks"] is [[String: Any]] else {
+                return
+            }
+            if FileManager.default.fileExists(atPath: storageFileURL.path),
+               let prevData = try? Data(contentsOf: storageFileURL) {
+                writePrivateFile(prevData, to: storageBackupFileURL)
+            }
+            writePrivateFile(data, to: storageFileURL)
+            refreshBootstrapUserScript(on: userContentController)
         } else if message.name == "theme", let isDark = message.body as? Bool {
-            DispatchQueue.main.async { [weak self] in
-                guard let self = self else { return }
-                if isDark {
-                    self.window.appearance = NSAppearance(named: .darkAqua)
-                    self.window.backgroundColor = NSColor(calibratedRed: 0x18 / 255.0, green: 0x22 / 255.0, blue: 0x2d / 255.0, alpha: 1.0)
-                } else {
-                    self.window.appearance = NSAppearance(named: .aqua)
-                    self.window.backgroundColor = NSColor.white
-                }
+            if isDark {
+                self.window.appearance = NSAppearance(named: .darkAqua)
+                self.window.backgroundColor = NSColor(calibratedRed: 0x18 / 255.0, green: 0x22 / 255.0, blue: 0x2d / 255.0, alpha: 1.0)
+            } else {
+                self.window.appearance = NSAppearance(named: .aqua)
+                self.window.backgroundColor = NSColor.white
             }
         } else if message.name == "windowDrag" {
-            DispatchQueue.main.async { [weak self] in
-                guard let self = self else { return }
-                if let event = self.webView.lastMouseDownEvent {
-                    self.window.performDrag(with: event)
-                } else if let current = NSApp.currentEvent {
-                    self.window.performDrag(with: current)
-                }
+            guard let event = self.webView.lastMouseDownEvent,
+                  event.type == .leftMouseDown,
+                  (NSEvent.pressedMouseButtons & 1) != 0,
+                  ProcessInfo.processInfo.systemUptime - event.timestamp < 0.25 else {
+                self.webView.lastMouseDownEvent = nil
+                return
             }
+            self.webView.lastMouseDownEvent = nil
+            self.window.performDrag(with: event)
         } else if message.name == "zoom", let scale = message.body as? Double {
-            DispatchQueue.main.async { [weak self] in
-                self?.webView.pageZoom = CGFloat(scale)
-            }
+            guard scale.isFinite else { return }
+            self.webView.pageZoom = CGFloat(min(1.8, max(0.7, scale)))
         } else if message.name == "haptic" {
             let style = (message.body as? String) ?? "selection"
             TrackpadHapticEngine.shared.trigger(style: style)
@@ -498,6 +685,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         if !flag {
             window.makeKeyAndOrderFront(nil)
+            window.makeFirstResponder(webView)
+            NSApp.activate(ignoringOtherApps: true)
         }
         return true
     }
@@ -533,22 +722,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         let editMenu = NSMenu(title: "Edit")
         editMenuItem.submenu = editMenu
         editMenu.addItem(withTitle: "Undo", action: #selector(triggerWebUndo), keyEquivalent: "z")
+        let redoItem = editMenu.addItem(withTitle: "Redo", action: #selector(triggerWebRedo), keyEquivalent: "z")
+        redoItem.keyEquivalentModifierMask = [.command, .shift]
         editMenu.addItem(NSMenuItem.separator())
         editMenu.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
         editMenu.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
         editMenu.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
         editMenu.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
 
-        // View Menu (Zoom shortcuts & Privacy Blur)
+        // View Menu (Zoom shortcuts & Privacy Redaction)
         let viewMenuItem = NSMenuItem()
         mainMenu.addItem(viewMenuItem)
         let viewMenu = NSMenu(title: "View")
         viewMenuItem.submenu = viewMenu
-        viewMenu.addItem(withTitle: "Toggle Privacy Blur", action: #selector(triggerPrivacyToggle), keyEquivalent: "b")
+        viewMenu.addItem(withTitle: "Toggle Privacy Mode", action: #selector(triggerPrivacyToggle), keyEquivalent: "b")
         viewMenu.addItem(NSMenuItem.separator())
         viewMenu.addItem(withTitle: "Zoom In", action: #selector(triggerZoomIn), keyEquivalent: "=")
-        let zoomInPlus = viewMenu.addItem(withTitle: "Zoom In (+)", action: #selector(triggerZoomIn), keyEquivalent: "+")
+        let zoomInPlus = viewMenu.addItem(withTitle: "Zoom In", action: #selector(triggerZoomIn), keyEquivalent: "+")
         zoomInPlus.keyEquivalentModifierMask = [.command]
+        zoomInPlus.isAlternate = true
         viewMenu.addItem(withTitle: "Zoom Out", action: #selector(triggerZoomOut), keyEquivalent: "-")
         viewMenu.addItem(withTitle: "Actual Size", action: #selector(triggerZoomReset), keyEquivalent: "0")
 
@@ -564,27 +756,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     }
 
     @objc private func triggerWebUndo() {
-        let js = "window.dispatchEvent(new KeyboardEvent('keydown', { key: 'z', metaKey: true, bubbles: true }));"
+        let js = "window.dispatchEvent(new KeyboardEvent('keydown', { key: 'z', code: 'KeyZ', metaKey: true, bubbles: true }));"
+        webView?.evaluateJavaScript(js, completionHandler: nil)
+    }
+
+    @objc private func triggerWebRedo() {
+        let js = "window.dispatchEvent(new KeyboardEvent('keydown', { key: 'z', code: 'KeyZ', metaKey: true, shiftKey: true, bubbles: true }));"
         webView?.evaluateJavaScript(js, completionHandler: nil)
     }
 
     @objc private func triggerPrivacyToggle() {
-        let js = "window.dispatchEvent(new KeyboardEvent('keydown', { key: 'b', ctrlKey: true, bubbles: true }));"
+        let js = "window.dispatchEvent(new KeyboardEvent('keydown', { key: 'b', code: 'KeyB', metaKey: true, bubbles: true }));"
         webView?.evaluateJavaScript(js, completionHandler: nil)
     }
 
     @objc private func triggerZoomIn() {
-        let js = "window.dispatchEvent(new KeyboardEvent('keydown', { key: '=', ctrlKey: true, bubbles: true }));"
+        let js = "window.dispatchEvent(new KeyboardEvent('keydown', { key: '=', code: 'Equal', metaKey: true, bubbles: true }));"
         webView?.evaluateJavaScript(js, completionHandler: nil)
     }
 
     @objc private func triggerZoomOut() {
-        let js = "window.dispatchEvent(new KeyboardEvent('keydown', { key: '-', ctrlKey: true, bubbles: true }));"
+        let js = "window.dispatchEvent(new KeyboardEvent('keydown', { key: '-', code: 'Minus', metaKey: true, bubbles: true }));"
         webView?.evaluateJavaScript(js, completionHandler: nil)
     }
 
     @objc private func triggerZoomReset() {
-        let js = "window.dispatchEvent(new KeyboardEvent('keydown', { key: '0', ctrlKey: true, bubbles: true }));"
+        let js = "window.dispatchEvent(new KeyboardEvent('keydown', { key: '0', code: 'Digit0', metaKey: true, bubbles: true }));"
         webView?.evaluateJavaScript(js, completionHandler: nil)
     }
 }

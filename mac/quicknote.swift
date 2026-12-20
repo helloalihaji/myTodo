@@ -297,6 +297,10 @@ final class QuickNotePanel: NSPanel {
 
     override func sendEvent(_ event: NSEvent) {
         if event.type == .keyDown && event.keyCode == 53 {
+            if let tv = firstResponder as? NSTextView, tv.hasMarkedText() {
+                super.sendEvent(event)
+                return
+            }
             onEscape?()
             return
         }
@@ -313,6 +317,7 @@ final class QuickNoteTextView: NSTextView {
     private let noteFont = NSFont.systemFont(ofSize: 14, weight: .medium)
 
     func applyBrightTextStyling() {
+        guard !hasMarkedText() else { return }
         appearance = NSAppearance(named: .darkAqua)
         drawsBackground = false
         backgroundColor = .clear
@@ -337,6 +342,7 @@ final class QuickNoteTextView: NSTextView {
             .paragraphStyle: paragraph
         ]
         if let storage = textStorage, storage.length > 0 {
+            storage.beginEditing()
             storage.addAttributes(
                 [
                     .font: noteFont,
@@ -345,6 +351,7 @@ final class QuickNoteTextView: NSTextView {
                 ],
                 range: NSRange(location: 0, length: storage.length)
             )
+            storage.endEditing()
         }
     }
 
@@ -355,6 +362,10 @@ final class QuickNoteTextView: NSTextView {
     }
 
     override func keyDown(with event: NSEvent) {
+        if hasMarkedText() {
+            super.keyDown(with: event)
+            return
+        }
         if event.keyCode == 53 { // Escape
             onCancel?()
             return
@@ -402,12 +413,13 @@ final class QuickNoteAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
     private var eventHandlerRef: EventHandlerRef?
     private var globalMouseMonitor: Any?
     private var localMouseMonitor: Any?
-    private var localKeyMonitor: Any?
-    private var parentWatchTimer: Timer?
+    private var parentExitSource: DispatchSourceProcess?
+    private var lockFileDescriptor: Int32 = -1
     private var lastToggleTimestamp: TimeInterval = 0
     private var previousFrontmostApp: NSRunningApplication?
 
     private var sessionSubmittedNotes: [SessionNoteItem] = []
+    private var sessionRowsDirty: Bool = false
     private var isRTL: Bool = true
     private let parentPID: pid_t = getppid()
 
@@ -417,19 +429,41 @@ final class QuickNoteAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
     private let sessionRowHeight: CGFloat = 28
     private let maxVisibleSessionRows: Int = 6
 
-    private let storageFileURL: URL = {
+    private let appSupportDir: URL = {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
         let dir = appSupport.appendingPathComponent("myTodo", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir.appendingPathComponent("task-storage.json")
+        try? FileManager.default.createDirectory(
+            at: dir,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        return dir
     }()
 
+    private lazy var storageFileURL: URL = appSupportDir.appendingPathComponent("task-storage.json")
+    private lazy var lockFileURL: URL = appSupportDir.appendingPathComponent("quicknote.lock")
+
+    private func acquireSingleInstanceLock() -> Bool {
+        let fd = open(lockFileURL.path, O_CREAT | O_RDWR, 0o600)
+        guard fd >= 0 else { return false }
+        if flock(fd, LOCK_EX | LOCK_NB) != 0 {
+            close(fd)
+            return false
+        }
+        lockFileDescriptor = fd
+        return true
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
+        guard acquireSingleInstanceLock() else {
+            NSApp.terminate(nil)
+            return
+        }
         setupEditMenu()
         setupQuickNotePanel()
         registerGlobalQuickNoteHotKey()
-        installEventMonitors()
-        startParentWatchTimer()
+        installPersistentMonitors()
+        startParentExitMonitor()
         DistributedNotificationCenter.default().addObserver(
             self,
             selector: #selector(handleToggleNotification(_:)),
@@ -438,19 +472,51 @@ final class QuickNoteAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         )
     }
 
+    func applicationWillTerminate(_ notification: Notification) {
+        removeGlobalMouseMonitor()
+        if let m = localMouseMonitor {
+            NSEvent.removeMonitor(m)
+            localMouseMonitor = nil
+        }
+        if let hk = hotKeyRef {
+            UnregisterEventHotKey(hk)
+            hotKeyRef = nil
+        }
+        if let eh = eventHandlerRef {
+            RemoveEventHandler(eh)
+            eventHandlerRef = nil
+        }
+        parentExitSource?.cancel()
+        parentExitSource = nil
+        if lockFileDescriptor >= 0 {
+            flock(lockFileDescriptor, LOCK_UN)
+            close(lockFileDescriptor)
+            lockFileDescriptor = -1
+        }
+    }
+
     @objc private func handleToggleNotification(_ note: Notification) {
         DispatchQueue.main.async { [weak self] in
             self?.toggleQuickNotePanel()
         }
     }
 
-    private func startParentWatchTimer() {
-        parentWatchTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
-            guard let self = self else { return }
-            if kill(self.parentPID, 0) != 0 {
-                NSApp.terminate(nil)
-            }
+    private func startParentExitMonitor() {
+        guard parentPID > 1 else { return }
+        if kill(parentPID, 0) != 0 && errno == ESRCH {
+            NSApp.terminate(nil)
+            return
         }
+        let source = DispatchSource.makeProcessSource(
+            identifier: parentPID,
+            eventMask: .exit,
+            queue: .main
+        )
+        source.setEventHandler {
+            NSApp.terminate(nil)
+        }
+        source.resume()
+        parentExitSource = source
     }
 
     private func setupEditMenu() {
@@ -459,7 +525,6 @@ final class QuickNoteAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         mainMenu.addItem(appMenuItem)
         let appMenu = NSMenu()
         appMenuItem.submenu = appMenu
-        appMenu.addItem(withTitle: "Quit", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
 
         let editMenuItem = NSMenuItem()
         mainMenu.addItem(editMenuItem)
@@ -650,6 +715,7 @@ final class QuickNoteAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
 
     private func deleteSessionNote(_ item: SessionNoteItem) {
         sessionSubmittedNotes.removeAll { $0.id == item.id }
+        sessionRowsDirty = true
         updateQuickNoteLayout()
         quickNotePanel.makeFirstResponder(textView)
 
@@ -657,7 +723,7 @@ final class QuickNoteAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         DistributedNotificationCenter.default().postNotificationName(
             Notification.Name("com.alirezahaji.mytodo.deleteTask"),
             object: item.id,
-            userInfo: ["id": item.id, "text": item.text],
+            userInfo: ["id": item.id],
             deliverImmediately: true
         )
     }
@@ -665,7 +731,6 @@ final class QuickNoteAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
     private func updateQuickNoteLayout() {
         let text = textView.string
         placeholderField.isHidden = !text.isEmpty
-        textView.applyBrightTextStyling()
 
         scrollView.automaticallyAdjustsContentInsets = false
         scrollView.contentInsets = NSEdgeInsets(top: 0, left: 0, bottom: 0, right: 0)
@@ -715,17 +780,29 @@ final class QuickNoteAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
                 width: panelWidth,
                 height: listSectionHeight - 1
             )
-            rebuildSessionRows(width: panelWidth)
+            if sessionRowsDirty {
+                sessionRowsDirty = false
+                rebuildSessionRows(width: panelWidth)
+            }
         } else {
             dividerView.isHidden = true
             sessionListContainer.isHidden = true
-            sessionRowViews.removeAll()
+            if sessionRowsDirty {
+                sessionRowsDirty = false
+                sessionListContainer.subviews.forEach { $0.removeFromSuperview() }
+                sessionRowViews.removeAll()
+            }
         }
 
         let totalHeight = inputBarHeight + listSectionHeight
         let currentFrame = quickNotePanel.frame
         if abs(currentFrame.height - totalHeight) > 0.5 {
-            let newOriginY = currentFrame.maxY - totalHeight
+            var newOriginY = currentFrame.maxY - totalHeight
+            if let screen = quickNotePanel.screen ?? NSScreen.main {
+                let minY = screen.visibleFrame.minY + 12
+                let maxY = screen.visibleFrame.maxY - totalHeight - 12
+                newOriginY = max(minY, min(newOriginY, maxY))
+            }
             let nextFrame = NSRect(
                 x: currentFrame.origin.x,
                 y: newOriginY,
@@ -759,7 +836,7 @@ final class QuickNoteAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
                 nil,
                 &hotKeyID
             )
-            if status == noErr && hotKeyID.id == 1 {
+            if status == noErr && hotKeyID.signature == OSType(0x4D54444F) && hotKeyID.id == 1 {
                 DispatchQueue.main.async {
                     globalQuickNoteDelegate?.toggleQuickNotePanel()
                 }
@@ -769,7 +846,7 @@ final class QuickNoteAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         }
 
         globalHotKeyHandlerUPP = handler
-        InstallEventHandler(
+        let installStatus = InstallEventHandler(
             GetApplicationEventTarget(),
             handler,
             1,
@@ -777,9 +854,10 @@ final class QuickNoteAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
             nil,
             &eventHandlerRef
         )
+        guard installStatus == noErr else { return }
 
         let hotKeyID = EventHotKeyID(signature: OSType(0x4D54444F), id: 1) // 'MTDO'
-        RegisterEventHotKey(
+        _ = RegisterEventHotKey(
             UInt32(kVK_ANSI_N),
             UInt32(controlKey | optionKey),
             hotKeyID,
@@ -789,16 +867,7 @@ final class QuickNoteAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         )
     }
 
-    private func installEventMonitors() {
-        globalMouseMonitor = NSEvent.addGlobalMonitorForEvents(
-            matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]
-        ) { [weak self] _ in
-            guard let self = self, self.quickNotePanel.isVisible else { return }
-            DispatchQueue.main.async {
-                self.closeQuickNotePanel(restorePreviousApp: false)
-            }
-        }
-
+    private func installPersistentMonitors() {
         localMouseMonitor = NSEvent.addLocalMonitorForEvents(
             matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]
         ) { [weak self] event in
@@ -809,30 +878,31 @@ final class QuickNoteAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
             return event
         }
 
-        localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            guard let self = self else { return event }
-            let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-            let shortcutFlags = flags.intersection([.command, .control, .option, .shift])
-
-            if event.keyCode == UInt16(kVK_ANSI_N) && shortcutFlags == [.control, .option] {
-                self.toggleQuickNotePanel()
-                return nil
-            }
-
-            if self.quickNotePanel.isVisible && event.keyCode == 53 { // Escape
-                self.closeQuickNotePanel(restorePreviousApp: true)
-                return nil
-            }
-
-            return event
-        }
-
         NotificationCenter.default.addObserver(
             self,
             selector: #selector(handleAppDidResignActive),
             name: NSApplication.didResignActiveNotification,
             object: nil
         )
+    }
+
+    private func installGlobalMouseMonitor() {
+        guard globalMouseMonitor == nil else { return }
+        globalMouseMonitor = NSEvent.addGlobalMonitorForEvents(
+            matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]
+        ) { [weak self] _ in
+            guard let self = self, self.quickNotePanel.isVisible else { return }
+            DispatchQueue.main.async {
+                self.closeQuickNotePanel(restorePreviousApp: false)
+            }
+        }
+    }
+
+    private func removeGlobalMouseMonitor() {
+        if let m = globalMouseMonitor {
+            NSEvent.removeMonitor(m)
+            globalMouseMonitor = nil
+        }
     }
 
     @objc private func handleAppDidResignActive() {
@@ -871,6 +941,7 @@ final class QuickNoteAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         }
 
         sessionSubmittedNotes.removeAll()
+        sessionRowsDirty = true
         textView.string = ""
         applyDirectionAndPlaceholder()
 
@@ -892,8 +963,9 @@ final class QuickNoteAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         let frame = NSRect(origin: NSPoint(x: originX, y: originY), size: panelSize)
         quickNotePanel.setFrame(frame, display: true)
         updateQuickNoteLayout()
+        installGlobalMouseMonitor()
 
-        NSApp.activate(ignoringOtherApps: true)
+        NSApp.activate()
         quickNotePanel.makeKeyAndOrderFront(nil)
         textView.applyBrightTextStyling()
         quickNotePanel.makeFirstResponder(textView)
@@ -907,7 +979,9 @@ final class QuickNoteAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
 
     private func closeQuickNotePanel(restorePreviousApp: Bool) {
         guard quickNotePanel != nil && quickNotePanel.isVisible else { return }
+        removeGlobalMouseMonitor()
         sessionSubmittedNotes.removeAll()
+        sessionRowsDirty = true
         textView.string = ""
         quickNotePanel.orderOut(nil)
 
@@ -918,16 +992,17 @@ final class QuickNoteAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
     }
 
     private func submitQuickNote() {
-        let trimmed = textView.string.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = String(textView.string.trimmingCharacters(in: .whitespacesAndNewlines).prefix(10_000))
         guard !trimmed.isEmpty else {
             return
         }
 
-        let newId = String(UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: "").prefix(7))
+        let newId = UUID().uuidString.lowercased()
         let item = SessionNoteItem(id: newId, text: trimmed)
 
         // Keep the note in the session list at the bottom of the popup
         sessionSubmittedNotes.insert(item, at: 0)
+        sessionRowsDirty = true
 
         // Clear input for the next note without closing the popup
         textView.string = ""
@@ -936,7 +1011,7 @@ final class QuickNoteAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
 
         NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .now)
 
-        // Prepend to disk backup and notify main myTodo app immediately
+        // Safely prepend to disk backup and notify main myTodo app immediately
         prependTaskInStorageFile(item)
         DistributedNotificationCenter.default().postNotificationName(
             Notification.Name("com.alirezahaji.mytodo.prependTask"),
@@ -948,38 +1023,45 @@ final class QuickNoteAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
 
     private func prependTaskInStorageFile(_ item: SessionNoteItem) {
         let isoNow = ISO8601DateFormatter().string(from: Date())
-        let newTask: [String: Any?] = [
+        let newTask: [String: Any] = [
             "id": item.id,
             "content": item.text,
             "isSection": false,
+            "isSubItem": false,
             "isNewlyCreated": false,
             "isDone": false,
-            "completedAt": nil,
+            "completedAt": NSNull(),
             "createdAt": isoNow
         ]
 
-        var root: [String: Any] = ["state": ["tasks": [newTask]], "version": 0]
-        if let existingData = try? Data(contentsOf: storageFileURL),
-           let parsed = try? JSONSerialization.jsonObject(with: existingData) as? [String: Any],
-           var state = parsed["state"] as? [String: Any] {
+        var root: [String: Any]
+        if FileManager.default.fileExists(atPath: storageFileURL.path) {
+            // NEVER wipe an existing file if reading or parsing fails
+            guard let existingData = try? Data(contentsOf: storageFileURL),
+                  var parsed = try? JSONSerialization.jsonObject(with: existingData) as? [String: Any],
+                  var state = parsed["state"] as? [String: Any] else {
+                return
+            }
             var tasks = (state["tasks"] as? [[String: Any]]) ?? []
             if tasks.count == 1,
                let firstContent = tasks[0]["content"] as? String,
                firstContent.isEmpty,
                (tasks[0]["isSection"] as? Bool) != true,
                (tasks[0]["isDone"] as? Bool) != true {
-                tasks = [newTask as [String: Any]]
+                tasks = [newTask]
             } else {
-                tasks.insert(newTask as [String: Any], at: 0)
+                tasks.insert(newTask, at: 0)
             }
             state["tasks"] = tasks
+            parsed["state"] = state
             root = parsed
-            root["state"] = state
+        } else {
+            root = ["state": ["tasks": [newTask]], "version": 0]
         }
 
-        if let outData = try? JSONSerialization.data(withJSONObject: root),
-           let outString = String(data: outData, encoding: .utf8) {
-            try? outString.write(to: storageFileURL, atomically: true, encoding: .utf8)
+        if let outData = try? JSONSerialization.data(withJSONObject: root) {
+            try? outData.write(to: storageFileURL, options: .atomic)
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: storageFileURL.path)
         }
     }
 
@@ -993,18 +1075,28 @@ final class QuickNoteAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
 
         let beforeCount = tasks.count
         tasks.removeAll { ($0["id"] as? String) == item.id }
-        if tasks.count == beforeCount {
-            if let idx = tasks.firstIndex(where: { ($0["content"] as? String) == item.text && ($0["isDone"] as? Bool) != true }) {
-                tasks.remove(at: idx)
-            }
+        guard tasks.count != beforeCount else { return }
+
+        if !tasks.contains(where: { ($0["isDone"] as? Bool) != true && ($0["isSection"] as? Bool) != true }) {
+            let isoNow = ISO8601DateFormatter().string(from: Date())
+            tasks.insert([
+                "id": UUID().uuidString.lowercased(),
+                "content": "",
+                "isSection": false,
+                "isSubItem": false,
+                "isNewlyCreated": false,
+                "isDone": false,
+                "completedAt": NSNull(),
+                "createdAt": isoNow
+            ], at: 0)
         }
 
         state["tasks"] = tasks
         parsed["state"] = state
 
-        if let outData = try? JSONSerialization.data(withJSONObject: parsed),
-           let outString = String(data: outData, encoding: .utf8) {
-            try? outString.write(to: storageFileURL, atomically: true, encoding: .utf8)
+        if let outData = try? JSONSerialization.data(withJSONObject: parsed) {
+            try? outData.write(to: storageFileURL, options: .atomic)
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: storageFileURL.path)
         }
     }
 }

@@ -1,30 +1,50 @@
 import { Task } from '../types';
 
+const shortDateFormatterEn = new Intl.DateTimeFormat('en-US', {
+  month: 'short',
+  day: 'numeric',
+});
+
+const shortDateFormatterFa = new Intl.DateTimeFormat('fa-IR', {
+  month: 'short',
+  day: 'numeric',
+});
+
+const persianDigits = ['۰', '۱', '۲', '۳', '۴', '۵', '۶', '۷', '۸', '۹'];
+
+export const toPersianDigits = (value: number | string): string =>
+  String(value).replace(/\d/g, (d) => persianDigits[Number(d)] ?? d);
+
+export const formatShortDate = (dateString: string, isRTL = false): string => {
+  if (!dateString) return '';
+  const date = new Date(dateString);
+  if (Number.isNaN(date.getTime())) return '';
+  return (isRTL ? shortDateFormatterFa : shortDateFormatterEn).format(date);
+};
+
 export const getRelativeTimeGroup = (dateString: string, isRTL = false): string => {
   if (!dateString) return isRTL ? 'نامشخص' : 'Unknown';
 
   const date = new Date(dateString);
-  if (isNaN(date.getTime())) return isRTL ? 'نامشخص' : 'Unknown';
+  if (Number.isNaN(date.getTime())) return isRTL ? 'نامشخص' : 'Unknown';
 
   const now = new Date();
-  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-  const taskDate = new Date(date.getFullYear(), date.getMonth(), date.getDate());
-
-  const diffTime = today.getTime() - taskDate.getTime();
-  const diffDays = Math.floor(diffTime / (1000 * 60 * 60 * 24));
+  const todayUtc = Date.UTC(now.getFullYear(), now.getMonth(), now.getDate());
+  const taskUtc = Date.UTC(date.getFullYear(), date.getMonth(), date.getDate());
+  const diffDays = Math.max(0, Math.round((todayUtc - taskUtc) / 86_400_000));
 
   if (isRTL) {
     if (diffDays === 0) return 'امروز';
     if (diffDays === 1) return 'دیروز';
-    if (diffDays <= 6) return `${diffDays} روز پیش`;
+    if (diffDays <= 6) return `${toPersianDigits(diffDays)} روز پیش`;
 
     const diffWeeks = Math.floor(diffDays / 7);
     if (diffWeeks === 1) return 'هفته گذشته';
-    if (diffWeeks <= 4) return `${diffWeeks} هفته پیش`;
+    if (diffWeeks <= 4) return `${toPersianDigits(diffWeeks)} هفته پیش`;
 
-    const diffMonths = Math.floor(diffDays / 30);
+    const diffMonths = Math.max(1, Math.floor(diffDays / 30));
     if (diffMonths === 1) return 'ماه گذشته';
-    return `${diffMonths} ماه پیش`;
+    return `${toPersianDigits(diffMonths)} ماه پیش`;
   }
 
   if (diffDays === 0) return 'Today';
@@ -35,9 +55,19 @@ export const getRelativeTimeGroup = (dateString: string, isRTL = false): string 
   if (diffWeeks === 1) return 'Last week';
   if (diffWeeks <= 4) return `${diffWeeks} weeks ago`;
 
-  const diffMonths = Math.floor(diffDays / 30);
+  const diffMonths = Math.max(1, Math.floor(diffDays / 30));
   if (diffMonths === 1) return 'Last month';
   return `${diffMonths} months ago`;
+};
+
+const getGroupRank = (dateString: string | null | undefined): number => {
+  if (!dateString) return Number.MAX_SAFE_INTEGER;
+  const date = new Date(dateString);
+  if (Number.isNaN(date.getTime())) return Number.MAX_SAFE_INTEGER;
+  const now = new Date();
+  const todayUtc = Date.UTC(now.getFullYear(), now.getMonth(), now.getDate());
+  const taskUtc = Date.UTC(date.getFullYear(), date.getMonth(), date.getDate());
+  return Math.max(0, Math.round((todayUtc - taskUtc) / 86_400_000));
 };
 
 export const groupTasksByRelativeDate = (
@@ -45,64 +75,22 @@ export const groupTasksByRelativeDate = (
   dateField: 'createdAt' | 'completedAt' = 'createdAt',
   isRTL = false
 ): [string, Task[]][] => {
-  const groups: Record<string, Task[]> = {};
+  const groups = new Map<string, { rank: number; tasks: Task[] }>();
 
   tasks.forEach((task) => {
-    const dateToUse = dateField === 'completedAt' ? task.completedAt : task.createdAt;
-    const group = getRelativeTimeGroup(dateToUse || task.createdAt, isRTL);
-    if (!groups[group]) {
-      groups[group] = [];
+    const dateToUse = dateField === 'completedAt' ? task.completedAt || task.createdAt : task.createdAt;
+    const label = getRelativeTimeGroup(dateToUse, isRTL);
+    const rank = getGroupRank(dateToUse);
+    const existing = groups.get(label);
+    if (existing) {
+      existing.rank = Math.min(existing.rank, rank);
+      existing.tasks.push(task);
+    } else {
+      groups.set(label, { rank, tasks: [task] });
     }
-    groups[group].push(task);
   });
 
-  const sortedGroups = Object.entries(groups).sort(([a], [b]) => {
-    const order = isRTL
-      ? [
-          'امروز',
-          'دیروز',
-          '2 روز پیش',
-          '3 روز پیش',
-          '4 روز پیش',
-          '5 روز پیش',
-          '6 روز پیش',
-          'هفته گذشته',
-          '2 هفته پیش',
-          '3 هفته پیش',
-          '4 هفته پیش',
-          'ماه گذشته',
-        ]
-      : [
-          'Today',
-          'Yesterday',
-          '2 days ago',
-          '3 days ago',
-          '4 days ago',
-          '5 days ago',
-          '6 days ago',
-          'Last week',
-          '2 weeks ago',
-          '3 weeks ago',
-          '4 weeks ago',
-          'Last month',
-        ];
-
-    const aIndex = order.indexOf(a);
-    const bIndex = order.indexOf(b);
-
-    if (aIndex !== -1 && bIndex !== -1) return aIndex - bIndex;
-    if (aIndex !== -1) return -1;
-    if (bIndex !== -1) return 1;
-
-    const monthRegex = isRTL ? /(\d+) ماه پیش/ : /(\d+) months ago/;
-    const aMatch = a.match(monthRegex);
-    const bMatch = a.match(monthRegex);
-    if (aMatch && bMatch) {
-      return parseInt(aMatch[1], 10) - parseInt(bMatch[1], 10);
-    }
-
-    return a.localeCompare(b);
-  });
-
-  return sortedGroups;
+  return Array.from(groups.entries())
+    .sort(([, a], [, b]) => a.rank - b.rank)
+    .map(([label, entry]) => [label, entry.tasks]);
 };

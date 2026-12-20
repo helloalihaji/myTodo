@@ -15,7 +15,9 @@ cd "$PROJECT_DIR"
 npm install --no-audit --no-fund
 npm run build
 
+killall myTodoQuickNote 2>/dev/null || true
 killall myTodo 2>/dev/null || true
+sleep 0.15
 
 rm -rf "$APP_BUNDLE" "$WORK_DIR"
 mkdir -p "$MACOS_DIR" "$WEB_DIR" "$ICONSET_DIR"
@@ -29,7 +31,6 @@ swiftc -O \
     -framework AppKit \
     -framework WebKit \
     "$PROJECT_DIR/mac/main.swift" \
-    -framework Carbon \
     -o "$MACOS_DIR/myTodo"
 
 swiftc -O \
