@@ -1,7 +1,14 @@
 {
-  "name": "mytodo-mac",
+  "name": "mytodo",
   "private": true,
   "version": "1.0.0",
+  "description": "A minimal, keyboard-first to-do list for macOS with a global Quick Note popup and Persian/RTL support.",
+  "license": "MIT",
+  "author": "Alireza Haji",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/helloalihaji/myTodo.git"
+  },
   "type": "module",
   "scripts": {
     "dev": "vite",

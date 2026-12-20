@@ -157,6 +157,7 @@ At the bottom of the window: the done-items toggle, LTR/RTL switch, privacy mode
 ```
 myTodo/
 ├── build_mac_app.sh          # builds myTodo.app
+├── FONT-LICENSE              # SIL OFL 1.1 for the bundled Vazirmatn font
 ├── index.html                # Vite entry (with CSP)
 ├── mac/
 │   ├── main.swift            # native window, WKWebView, storage bridge, menu, haptics
@@ -197,4 +198,4 @@ There is no automated test suite yet.
 
 MIT — see [LICENSE](LICENSE).
 
-The bundled Vazirmatn font is a separate work by its authors and is distributed under its own license (SIL Open Font License).
+The bundled **Vazirmatn** font (© The Vazirmatn Project Authors) is a separate work licensed under the SIL Open Font License, Version 1.1 — see [FONT-LICENSE](FONT-LICENSE).

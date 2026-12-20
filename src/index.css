@@ -5,7 +5,7 @@
 @font-face {
   font-family: 'Vazirmatn';
   src: url('/fonts/Vazirmatn-VF.woff2') format('woff2-variations'),
-       url('./fonts/Vazirmatn-VF.woff2') format('woff2');
+       url('/fonts/Vazirmatn-VF.woff2') format('woff2');
   font-weight: 100 900;
   font-style: normal;
   font-display: swap;
